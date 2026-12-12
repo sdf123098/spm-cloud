@@ -499,21 +499,41 @@ impl CloudStore {
         {
             return Err(CloudError::invalid_metadata("invalid password"));
         }
+        let stored_hash: Option<String> = {
+            let conn = self
+                .connection
+                .lock()
+                .map_err(|_| CloudError::configuration("database lock poisoned"))?;
+            conn.query_row(
+                "SELECT password_hash FROM account_credentials WHERE account_id = ?1",
+                [&login.account_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+        let Some(password_hash) = stored_hash else {
+            return Err(CloudError::Unauthenticated);
+        };
+        // Argon2 is deliberately expensive and CPU-bound. Verifying before
+        // taking the global connection lock keeps a login storm (or a
+        // password spray) from serializing every other API request behind it.
+        let upgraded = verify_migrated_password(&login.password, &password_hash)?;
         let mut conn = self
             .connection
             .lock()
             .map_err(|_| CloudError::configuration("database lock poisoned"))?;
-        let password_hash: Option<String> = conn
+        // A password rotation between the read and this write must invalidate
+        // the attempt instead of minting a session from the previous hash.
+        let current_hash: Option<String> = conn
             .query_row(
                 "SELECT password_hash FROM account_credentials WHERE account_id = ?1",
                 [&login.account_id],
                 |row| row.get(0),
             )
             .optional()?;
-        let Some(password_hash) = password_hash else {
+        if current_hash.as_deref() != Some(password_hash.as_str()) {
             return Err(CloudError::Unauthenticated);
-        };
-        let upgraded = verify_migrated_password(&login.password, &password_hash)?;
+        }
         let tx = conn.transaction()?;
         if let Some(upgraded) = upgraded {
             tx.execute(

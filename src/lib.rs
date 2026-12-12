@@ -2,6 +2,7 @@ pub mod account_links;
 pub mod admin;
 pub mod admin_settings;
 pub mod api;
+pub mod auth_limit;
 pub mod browser_auth;
 pub mod compat;
 pub mod config;

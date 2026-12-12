@@ -3,7 +3,7 @@ use std::{sync::Arc, time::SystemTime};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Extension, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
@@ -42,6 +42,7 @@ use crate::{
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) offline_requests: Arc<crate::offline_identity::OfflineRequestLimiter>,
+    pub(crate) auth_limits: Arc<crate::auth_limit::AuthLimits>,
     pub(crate) upload_slots: Arc<crate::performance::Limiter>,
     pub(crate) processing_slots: Arc<crate::performance::Limiter>,
     pub(crate) maintenance_lock: Arc<tokio::sync::Mutex<()>>,
@@ -90,6 +91,7 @@ impl AppState {
             .expect("validated performance");
         Self {
             offline_requests: Default::default(),
+            auth_limits: Arc::new(crate::auth_limit::AuthLimits::from_env()),
             upload_slots: crate::performance::Limiter::new(uploads),
             processing_slots: crate::performance::Limiter::new(processing),
             maintenance_lock: Default::default(),
@@ -506,17 +508,26 @@ async fn configure_identity_provider(
 async fn create_account(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Json(input): Json<CreateAccount>,
 ) -> Result<(StatusCode, Json<AccountSummary>), CloudError> {
     authorize_account_registration(&state, &headers)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(
-            state
-                .store
-                .create_account(&input.account_id, &input.password)?,
-        ),
-    ))
+    if state.runtime_config().allow_self_registration {
+        let ip = client_ip(&state, &headers, peer.map(|peer| peer.0.0.ip()));
+        let key = format!("registration-ip|{ip}");
+        if state.auth_limits.registration_per_ip.retry_after(&key) > 0 {
+            return Err(CloudError::RateLimited);
+        }
+        state.auth_limits.registration_per_ip.hit(&key);
+    }
+    // Password hashing is CPU-bound: keep it off the async workers.
+    let store = state.store.clone();
+    let account = tokio::task::spawn_blocking(move || {
+        store.create_account(&input.account_id, &input.password)
+    })
+    .await
+    .map_err(|_| CloudError::Internal(anyhow::anyhow!("account worker failed")))??;
+    Ok((StatusCode::CREATED, Json(account)))
 }
 
 fn authorize_account_registration(state: &AppState, headers: &HeaderMap) -> Result<(), CloudError> {
@@ -533,9 +544,39 @@ fn authorize_account_registration(state: &AppState, headers: &HeaderMap) -> Resu
 
 async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Json(input): Json<LoginRequest>,
 ) -> Result<Json<crate::models::SessionResponse>, CloudError> {
-    Ok(Json(state.store.issue_session(&input)?))
+    let ip = client_ip(&state, &headers, peer.map(|peer| peer.0.0.ip()));
+    let ip_key = format!("password-ip|{ip}");
+    let account_key = format!(
+        "password-account|{ip}|{}",
+        input.account_id.trim().to_ascii_lowercase()
+    );
+    let limits = &state.auth_limits;
+    if limits.password_per_ip.retry_after(&ip_key) > 0
+        || limits.password_failure.retry_after(&account_key) > 0
+    {
+        return Err(CloudError::RateLimited);
+    }
+    limits.password_per_ip.hit(&ip_key);
+    let store = state.store.clone();
+    let outcome = tokio::task::spawn_blocking(move || store.issue_session(&input))
+        .await
+        .map_err(|_| CloudError::Internal(anyhow::anyhow!("login worker failed")))?;
+    match outcome {
+        Ok(session) => {
+            limits.password_failure.clear(&account_key);
+            Ok(Json(session))
+        }
+        Err(error) => {
+            if matches!(error, CloudError::Unauthenticated) {
+                limits.password_failure.hit(&account_key);
+            }
+            Err(error)
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -1374,6 +1415,26 @@ pub fn now_unix_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// Resolve the connecting client address. The reverse proxy header is honored
+/// only when the peer itself is a configured trusted proxy, so the public
+/// listener cannot be steered onto a spoofed identity bucket.
+pub(crate) fn client_ip(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+) -> String {
+    if peer.is_some_and(|ip| state.runtime_config().trusted_proxy_ips.contains(&ip))
+        && let Some(ip) = headers
+            .get("x-spm-client-ip")
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| value.parse::<std::net::IpAddr>().ok())
+    {
+        return ip.to_string();
+    }
+    peer.map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".into())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1510,6 +1571,7 @@ pub(crate) mod tests {
         (
             AppState {
                 offline_requests: Default::default(),
+                auth_limits: Arc::new(crate::auth_limit::AuthLimits::from_env()),
                 upload_slots: crate::performance::Limiter::new(4),
                 processing_slots: crate::performance::Limiter::new(2),
                 maintenance_lock: Default::default(),
@@ -2458,6 +2520,7 @@ pub(crate) mod tests {
         let denied = create_account(
             State(disabled.clone()),
             HeaderMap::new(),
+            None,
             Json(registration_input()),
         )
         .await;
@@ -2468,16 +2531,21 @@ pub(crate) mod tests {
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer bootstrap-secret"),
         );
-        let admin_created = create_account(State(disabled), headers, Json(registration_input()))
-            .await
-            .unwrap();
+        let admin_created =
+            create_account(State(disabled), headers, None, Json(registration_input()))
+                .await
+                .unwrap();
         assert_eq!(admin_created.0, StatusCode::CREATED);
 
         let (enabled, _enabled_directory) = test_state(true);
-        let public_created =
-            create_account(State(enabled), HeaderMap::new(), Json(registration_input()))
-                .await
-                .unwrap();
+        let public_created = create_account(
+            State(enabled),
+            HeaderMap::new(),
+            None,
+            Json(registration_input()),
+        )
+        .await
+        .unwrap();
         assert_eq!(public_created.0, StatusCode::CREATED);
         assert_eq!(public_created.1.account_id, "player_one");
     }

@@ -121,16 +121,7 @@ pub async fn link_challenge(
 }
 
 fn requester(state: &AppState, headers: &HeaderMap, peer: Option<std::net::IpAddr>) -> String {
-    if peer.is_some_and(|ip| state.runtime_config().trusted_proxy_ips.contains(&ip))
-        && let Some(ip) = headers
-            .get("x-spm-client-ip")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|v| v.parse::<std::net::IpAddr>().ok())
-    {
-        return ip.to_string();
-    }
-    peer.map(|p| p.to_string())
-        .unwrap_or_else(|| "unknown".into())
+    crate::api::client_ip(state, headers, peer)
 }
 
 fn create(
@@ -147,6 +138,16 @@ fn create(
     {
         return Err(CloudError::invalid_metadata("invalid username"));
     }
+    let limits = &state.auth_limits;
+    let requester_hash = hash(requester);
+    let identity_key = crate::auth_limit::failure_key(&requester_hash, &input.username);
+    let exempt = limits.is_exempt(&input.username);
+    if !exempt
+        && (limits.challenge_per_ip.retry_after(&requester_hash) > 0
+            || limits.challenge_per_identity.retry_after(&identity_key) > 0)
+    {
+        return Err(CloudError::RateLimited);
+    }
     let conn = state
         .store
         .connection
@@ -160,23 +161,19 @@ fn create(
     if !enabled {
         return Err(CloudError::IdentityProviderUntrusted);
     }
-    let requester = hash(requester);
-    let recent: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM game_auth_challenges WHERE requester_hash=?1 AND created_at>?2",
-        params![requester, now() - 120],
-        |r| r.get(0),
-    )?;
-    if recent >= 20 {
-        return Err(CloudError::RateLimited);
-    }
     conn.execute(
         "DELETE FROM game_auth_challenges WHERE expires_at<?1",
         [now() - 300],
     )?;
     let id = format!("challenge_{}", Uuid::new_v4().simple());
     let nonce = Uuid::new_v4().simple().to_string();
-    conn.execute("INSERT INTO game_auth_challenges(challenge_hash,purpose,account_id,provider_id,username,profile_uuid,server_id,requester_hash,created_at,expires_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![hash(&id),purpose,account,input.provider_id,input.username,input.profile_uuid.to_string(),nonce,requester,now(),now()+120])?;
+    conn.execute("INSERT INTO game_auth_challenges(challenge_hash,purpose,account_id,provider_id,username,profile_uuid,server_id,requester_hash,created_at,expires_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![hash(&id),purpose,account,input.provider_id,input.username,input.profile_uuid.to_string(),nonce,requester_hash,now(),now()+120])?;
     let mut response = json!({"challenge_id":id,"provider_id":input.provider_id,"server_id":nonce,"expires_in_seconds":120});
+    drop(conn);
+    if !exempt {
+        limits.challenge_per_ip.hit(&requester_hash);
+        limits.challenge_per_identity.hit(&identity_key);
+    }
     if input.provider_id == "official" {
         response["profile_key_payload"] = json!(profile_proof::payload(
             &state.config.origin,
@@ -242,7 +239,64 @@ fn claim(
     })
 }
 
+/// The stored challenge carries the identity that the failure budget is keyed
+/// by; a completion body only carries the challenge id.
+fn lookup_identity(
+    state: &AppState,
+    purpose: &str,
+    account: Option<&str>,
+    id: &str,
+) -> Result<Option<(String, String)>, CloudError> {
+    let conn = state
+        .store
+        .connection
+        .lock()
+        .map_err(|_| CloudError::configuration("database lock poisoned"))?;
+    let row = conn
+        .query_row(
+            "SELECT username, requester_hash FROM game_auth_challenges WHERE challenge_hash=?1 AND purpose=?2 AND account_id IS ?3",
+            params![hash(id), purpose, account],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row)
+}
+
 async fn complete(
+    state: &AppState,
+    purpose: &str,
+    account: Option<&str>,
+    id: &str,
+    input: &CompleteInput,
+) -> Result<Json<Value>, CloudError> {
+    let limits = &state.auth_limits;
+    let identity = lookup_identity(state, purpose, account, id)?;
+    if let Some((username, requester_hash)) = &identity
+        && !limits.is_exempt(username)
+        && limits
+            .failure_per_identity
+            .retry_after(&crate::auth_limit::failure_key(requester_hash, username))
+            > 0
+    {
+        return Err(CloudError::RateLimited);
+    }
+    let outcome = complete_inner(state, purpose, account, id, input).await;
+    if let Some((username, requester_hash)) = &identity
+        && !limits.is_exempt(username)
+    {
+        let key = crate::auth_limit::failure_key(requester_hash, username);
+        match &outcome {
+            Ok(_) => limits.failure_per_identity.clear(&key),
+            Err(CloudError::IdentityProfileMismatch) => {
+                limits.failure_per_identity.hit(&key);
+            }
+            _ => {}
+        }
+    }
+    outcome
+}
+
+async fn complete_inner(
     state: &AppState,
     purpose: &str,
     account: Option<&str>,
@@ -437,9 +491,19 @@ pub(crate) async fn provider_client(
     base: &str,
     timeout: Duration,
 ) -> Result<(reqwest::Client, reqwest::Url), CloudError> {
+    provider_client_with(base, timeout, timeout).await
+}
+
+/// Provider client with separate DNS and request budgets so a login request
+/// never spends the whole client-visible timeout on name resolution.
+pub(crate) async fn provider_client_with(
+    base: &str,
+    dns_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<(reqwest::Client, reqwest::Url), CloudError> {
     let url = provider_url(base)?;
     let host = url.host_str().unwrap();
-    let addresses: Vec<_> = tokio::time::timeout(timeout, tokio::net::lookup_host((host, 443)))
+    let addresses: Vec<_> = tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host, 443)))
         .await
         .map_err(|_| CloudError::IdentityProviderUnavailable)?
         .map_err(|_| CloudError::IdentityProviderUnavailable)?
@@ -449,7 +513,7 @@ pub(crate) async fn provider_client(
         .no_proxy()
         .resolve_to_addrs(host, &addresses)
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
+        .timeout(request_timeout)
         .build()
         .map_err(|_| CloudError::IdentityProviderUnavailable)?;
     Ok((client, url))
@@ -467,18 +531,49 @@ fn provider_addresses(addresses: &[SocketAddr]) -> Result<(), CloudError> {
 
 async fn session_name(challenge: &Challenge, base: &str, path: &str) -> Result<String, CloudError> {
     session_path(path)?;
-    let (client, mut url) = provider_client(base, Duration::from_secs(5)).await?;
+    let started = std::time::Instant::now();
+    // This call sits inside a player login request: keep DNS and the request
+    // itself well below the client's 15 s budget and the proxy's response
+    // timeout, and log enough context to identify a failing provider.
+    let (client, mut url) =
+        match provider_client_with(base, Duration::from_secs(1), Duration::from_secs(2)).await {
+            Ok(parts) => parts,
+            Err(error) => {
+                tracing::warn!(
+                    provider = %challenge.provider,
+                    host = %base,
+                    path = %path,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    error = %error,
+                    "identity provider resolution failed"
+                );
+                return Err(error);
+            }
+        };
     url.set_path(&format!("{}{}", url.path().trim_end_matches('/'), path));
     url.query_pairs_mut()
         .append_pair("username", &challenge.username)
         .append_pair("serverId", &challenge.nonce);
-    let response = client
+    let response = match client
         .get(url)
         .header("accept", "application/json")
         .header("user-agent", "SPM-Cloud/1.0")
         .send()
         .await
-        .map_err(|_| CloudError::IdentityProviderUnavailable)?;
+    {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(
+                provider = %challenge.provider,
+                host = %base,
+                path = %path,
+                elapsed_ms = started.elapsed().as_millis(),
+                error = %error,
+                "identity provider request failed"
+            );
+            return Err(CloudError::IdentityProviderUnavailable);
+        }
+    };
     let status = response.status().as_u16();
     let content_type = response
         .headers()
@@ -489,13 +584,52 @@ async fn session_name(challenge: &Challenge, base: &str, path: &str) -> Result<S
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| CloudError::IdentityProviderUnavailable)?;
+        let Ok(chunk) = chunk else {
+            tracing::warn!(
+                provider = %challenge.provider,
+                host = %base,
+                path = %path,
+                status,
+                elapsed_ms = started.elapsed().as_millis(),
+                "identity provider response stream failed"
+            );
+            return Err(CloudError::IdentityProviderUnavailable);
+        };
         if bytes.len() + chunk.len() > 65536 {
+            tracing::warn!(
+                provider = %challenge.provider,
+                host = %base,
+                path = %path,
+                status,
+                bytes = bytes.len(),
+                "identity provider response exceeded the body budget"
+            );
             return Err(CloudError::IdentityProviderUnavailable);
         }
         bytes.extend_from_slice(&chunk);
     }
-    session_response(challenge, path, status, &content_type, &bytes)
+    let result = session_response(challenge, path, status, &content_type, &bytes);
+    match &result {
+        Err(CloudError::IdentityProviderUnavailable) => tracing::warn!(
+            provider = %challenge.provider,
+            host = %base,
+            path = %path,
+            status,
+            content_type = %content_type,
+            bytes = bytes.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "identity provider returned an unusable transient response"
+        ),
+        Err(CloudError::IdentityProfileMismatch) => tracing::debug!(
+            provider = %challenge.provider,
+            path = %path,
+            status,
+            elapsed_ms = started.elapsed().as_millis(),
+            "identity provider rejected the proof"
+        ),
+        _ => {}
+    }
+    result
 }
 
 fn session_response(
@@ -1111,7 +1245,7 @@ mod tests {
             claim(&state, "link", Some("account_local"), id),
             Err(CloudError::IdentityChallengeReplayed)
         ));
-        for _ in 1..20 {
+        for _ in 1..60 {
             let _ = create(&state, "login", None, &input, "client").unwrap();
         }
         assert!(matches!(

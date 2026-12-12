@@ -154,7 +154,7 @@ impl CloudError {
             Self::OfflineIdentityQuota => StatusCode::TOO_MANY_REQUESTS,
             Self::SettingsValidation(_) => StatusCode::BAD_REQUEST,
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,
-            Self::IdentityProviderUnavailable => StatusCode::BAD_GATEWAY,
+            Self::IdentityProviderUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::IdentityNotLinked => StatusCode::NOT_FOUND,
             Self::IdentityAlreadyLinked => StatusCode::CONFLICT,
             Self::AccountExists => StatusCode::CONFLICT,
@@ -200,6 +200,13 @@ impl IntoResponse for CloudError {
         }
         let status = self.status();
         let code = self.code();
+        // Machine-readable retry hint for transient failures: the player
+        // client backs off instead of hammering the login endpoint.
+        let retry_after = match &self {
+            Self::RateLimited => Some("60"),
+            Self::IdentityProviderUnavailable => Some("2"),
+            _ => None,
+        };
         let body = Json(ErrorBody {
             ok: false,
             code,
@@ -235,7 +242,14 @@ impl IntoResponse for CloudError {
                 _ => self.to_string(),
             },
         });
-        (status, body).into_response()
+        let mut response = (status, body).into_response();
+        if let Some(seconds) = retry_after {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static(seconds),
+            );
+        }
+        response
     }
 }
 
