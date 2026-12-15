@@ -147,7 +147,7 @@ impl CloudStore {
             crate::offline_identity::configure(&tx, &config.offline_identity)?;
             tx.commit()?;
         }
-        store.cleanup_peer_offers_at(crate::visual::now_ms())?;
+        store.cleanup_peer_offers_at(crate::player::now() * 1000)?;
         Ok(store)
     }
 

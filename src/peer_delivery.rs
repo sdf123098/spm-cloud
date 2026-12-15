@@ -450,6 +450,11 @@ mod tests {
 
     #[test]
     fn accepts_only_live_canonical_bounded_invitation_v1_3() {
+        let too_many_endpoints: &[&[u8]] = &[b"host:1"; 9];
+        let empty_endpoints: &[&[u8]] = &[];
+        let blank_endpoint: &[&[u8]] = &[b""];
+        let oversized_endpoint: &[&[u8]] = &[&[b'a'; 301]];
+        let invalid_endpoint: &[&[u8]] = &[b"bad host:1"];
         let now_ms = 1_800_000_000_000;
         let expiry = now_ms / 1000 + 60;
         let valid = invitation(expiry, INVITATION_MINOR, &[b"127.0.0.1:26437"]);
@@ -462,11 +467,11 @@ mod tests {
         );
         for text in [
             invitation(now_ms / 1000, INVITATION_MINOR, &[b"host:1"]),
-            invitation(expiry, INVITATION_MINOR, &[]),
-            invitation(expiry, INVITATION_MINOR, &[b""]),
-            invitation(expiry, INVITATION_MINOR, &[&[b'a'; 301]]),
-            invitation(expiry, INVITATION_MINOR, &[b"bad host:1"]),
-            invitation(expiry, INVITATION_MINOR, &[b"host:1"; 9]),
+            invitation(expiry, INVITATION_MINOR, empty_endpoints),
+            invitation(expiry, INVITATION_MINOR, blank_endpoint),
+            invitation(expiry, INVITATION_MINOR, oversized_endpoint),
+            invitation(expiry, INVITATION_MINOR, invalid_endpoint),
+            invitation(expiry, INVITATION_MINOR, too_many_endpoints),
             format!("{valid}="),
             format!("{valid}AAAA"),
             format!("x{valid}"),

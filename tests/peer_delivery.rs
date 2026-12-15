@@ -145,17 +145,19 @@ struct Players {
 async fn players(state: &AppState) -> Players {
     let publisher_uuid = Uuid::new_v4();
     let observer_uuid = Uuid::new_v4();
-    state
-        .store
-        .connection
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO identities(identity_id,account_id,identity_kind,profile_uuid,display_name,verified)
-             VALUES ('publisher','account_local','official',?1,'Publisher',1)",
-            [publisher_uuid.to_string()],
-        )
-        .unwrap();
+    let db = rusqlite::Connection::open(&state.runtime_config().database_path).unwrap();
+    db.execute(
+        "INSERT INTO accounts(account_id,created_at) VALUES ('account_local',datetime('now'))",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO identities(identity_id,account_id,identity_kind,profile_uuid,display_name,verified)
+         VALUES ('publisher','account_local','official',?1,'Publisher',1)",
+        [publisher_uuid.to_string()],
+    )
+    .unwrap();
+    drop(db);
     state
         .store
         .create_account("observer", OBSERVER_PASSWORD)
@@ -350,10 +352,21 @@ async fn hot_updates_gate_capability_offer_field_and_presence_heartbeat() {
     .await;
     assert_eq!(status, StatusCode::OK, "{heartbeat}");
     assert_eq!(heartbeat["revision"], 2);
+    // Keep the fresh presence timestamp intact while the heartbeat republishes its offer.
+    let refreshed_invitation = invitation_until(now_seconds() + 1800, 3);
+    let (status, receipt) = call(
+        &state,
+        "PUT",
+        "/v1/players/me/peer-offer",
+        Some(offer_body(players.publisher_uuid, &refreshed_invitation)),
+        Some(OWNER_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
     let (_, refreshed) = query(&state, &players.observer_token, &[players.publisher_uuid]).await;
     assert_eq!(
         refreshed["entries"][0]["peer_offer"]["invitation"],
-        invitation
+        refreshed_invitation
     );
 
     set_peer_delivery(&state, "off", 60, 4).await;
@@ -372,7 +385,7 @@ async fn hot_updates_gate_capability_offer_field_and_presence_heartbeat() {
         &state,
         "PUT",
         "/v1/players/me/peer-offer",
-        Some(offer_body(players.publisher_uuid, &invitation())),
+        Some(offer_body(players.publisher_uuid, &invitation)),
         Some(OWNER_TOKEN),
     )
     .await;
@@ -659,9 +672,14 @@ async fn per_identity_offer_quota_is_live_and_replacing_own_offer_does_not_consu
     let name = "QuotaPlayer";
     let offline_entity = spm_cloud::player::offline_uuid(name);
     {
-        let conn = state.store.connection.lock().unwrap();
-        conn.execute("INSERT INTO identities(identity_id,account_id,identity_kind,profile_uuid,display_name,verified) VALUES ('quota-identity','account_local','yggdrasil',?1,?2,1)", rusqlite::params![profile.to_string(), name]).unwrap();
-        conn.execute(
+        let db = rusqlite::Connection::open(&state.runtime_config().database_path).unwrap();
+        db.execute(
+            "INSERT INTO identities(identity_id,account_id,identity_kind,profile_uuid,display_name,verified)
+             VALUES ('quota-identity','account_local','yggdrasil',?1,?2,1)",
+            rusqlite::params![profile.to_string(), name],
+        )
+        .unwrap();
+        db.execute(
             "INSERT INTO player_canonical_names(identity_id,name) VALUES ('quota-identity',?1)",
             [name],
         )
