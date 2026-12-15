@@ -453,7 +453,7 @@ mod tests {
         let too_many_endpoints: &[&[u8]] = &[b"host:1"; 9];
         let empty_endpoints: &[&[u8]] = &[];
         let blank_endpoint: &[&[u8]] = &[b""];
-        let oversized_endpoint: &[&[u8]] = &[&[b'a'; 301]];
+        let oversized_endpoint: &[&[u8]] = &[b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"];
         let invalid_endpoint: &[&[u8]] = &[b"bad host:1"];
         let now_ms = 1_800_000_000_000;
         let expiry = now_ms / 1000 + 60;
