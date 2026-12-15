@@ -280,6 +280,10 @@ async fn hot_updates_gate_capability_offer_field_and_presence_heartbeat() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
+    let received_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
     assert_eq!(receipt["peer_offer"]["version"], 1);
     assert_eq!(
         receipt["peer_offer"]["capabilities"],
@@ -290,7 +294,12 @@ async fn hot_updates_gate_capability_offer_field_and_presence_heartbeat() {
         .as_i64()
         .unwrap();
     assert!(expiry > now_seconds() * 1000);
-    assert!(expiry <= now_seconds() * 1000 + 60_000);
+    let second_slack_ms = received_at_ms - now_seconds() * 1000;
+    assert!(
+        expiry <= received_at_ms + 60_000,
+        "{expiry} {received_at_ms}"
+    );
+    assert!(expiry >= received_at_ms + 60_000 - second_slack_ms);
 
     // A 2.4-era query shape/header ignores the additive field while retaining
     // the existing revision, null selection and publisher metadata.
@@ -609,15 +618,19 @@ async fn offer_expiry_honors_invitation_ttl_caps_cleans_and_survives_restart_unt
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
+    let after_register = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
     let expires = receipt["peer_offer"]["expires_at_unix_ms"]
         .as_i64()
         .unwrap();
     assert!(
-        expires <= before_register + 1000,
-        "{expires} {before_register}"
+        expires <= after_register + 1000,
+        "{expires} {after_register}"
     );
     assert!(
-        expires >= before_register + 900,
+        expires >= before_register + 1000,
         "{expires} {before_register}"
     );
     tokio::time::sleep(Duration::from_millis(1200)).await;
