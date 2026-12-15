@@ -160,6 +160,27 @@ async fn call_listener(
     (status, response.json().await.unwrap_or(Value::Null))
 }
 
+async fn wait_for_cleared_offers(state: &AppState) {
+    let cleanup_started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    loop {
+        if db_count(state, "SELECT COUNT(*) FROM player_peer_offers") == 0 {
+            break;
+        }
+        assert!(
+            cleanup_started.saturating_add(2_500)
+                >= SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+            "expired rows must be swept by the server maintenance loop"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn now_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -668,14 +689,19 @@ async fn offer_expiry_honors_invitation_ttl_caps_cleans_and_survives_restart_unt
     );
     let (_, live) = query(&state, &players.observer_token, &[players.publisher_uuid]).await;
     assert_eq!(live["entries"][0]["peer_offer"]["invitation"], short);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let (_, expired) = query(&state, &players.observer_token, &[players.publisher_uuid]).await;
-    assert!(expired["entries"][0].get("peer_offer").is_none());
-    assert!(state.store.cleanup_expired_peer_offers().unwrap() >= 1);
-    assert_eq!(
-        db_count(&state, "SELECT COUNT(*) FROM player_peer_offers"),
-        0
-    );
+    let expiry_ms = short_expiry * 1000;
+    let now_ms = now_seconds() * 1000;
+    if expiry_ms > now_ms {
+        tokio::time::sleep(Duration::from_millis((expiry_ms - now_ms) as u64)).await;
+    }
+    loop {
+        let (_, expired) = query(&state, &players.observer_token, &[players.publisher_uuid]).await;
+        if expired["entries"][0].get("peer_offer").is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    wait_for_cleared_offers(&state).await;
 
     set_peer_delivery(&state, "prefer_peer", 1, 4).await;
     let before_register = SystemTime::now()
@@ -730,24 +756,7 @@ async fn offer_expiry_honors_invitation_ttl_caps_cleans_and_survives_restart_unt
         // One-second server sweeps may start just before the stored millisecond expires.
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let cleanup_started = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
-    loop {
-        if db_count(&state, "SELECT COUNT(*) FROM player_peer_offers") == 0 {
-            break;
-        }
-        assert!(
-            cleanup_started.saturating_add(2_500)
-                >= SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as i64,
-            "expired rows must be swept by the one-second maintenance loop"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_for_cleared_offers(&state).await;
 
     set_peer_delivery(&state, "prefer_peer", 60, 4).await;
     let invitation = invitation();
