@@ -147,14 +147,9 @@ async fn players(state: &AppState) -> Players {
     let observer_uuid = Uuid::new_v4();
     let db = rusqlite::Connection::open(&state.runtime_config().database_path).unwrap();
     db.execute(
-        "INSERT INTO accounts(account_id,created_at) VALUES ('account_local',datetime('now'))",
-        [],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO identities(identity_id,account_id,identity_kind,profile_uuid,display_name,verified)
-         VALUES ('publisher','account_local','official',?1,'Publisher',1)",
-        [publisher_uuid.to_string()],
+        "INSERT OR REPLACE INTO identities(identity_id,account_id,identity_kind,profile_uuid,display_name,verified)
+         VALUES ('publisher',?1,'official',?2,'Publisher',1)",
+        rusqlite::params![state.runtime_config().bootstrap_account_id, publisher_uuid.to_string()],
     )
     .unwrap();
     drop(db);
