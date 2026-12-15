@@ -58,6 +58,7 @@ mod tests {
             updates: Default::default(),
             cache: Default::default(),
             offline_identity: Default::default(),
+            peer_delivery: Default::default(),
             database_backend: "sqlite".into(),
             mysql_url: None,
             microsoft_client_secret: None,

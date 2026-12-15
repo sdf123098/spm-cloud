@@ -122,6 +122,7 @@ impl AppState {
         config.updates.validate()?;
         config.cache.validate()?;
         config.offline_identity.validate()?;
+        config.peer_delivery.validate()?;
         {
             let mut conn = self
                 .store
@@ -206,6 +207,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/players/me/appearance",
             get(crate::player::get).put(crate::player::put),
+        )
+        .route(
+            "/v1/players/me/peer-offer",
+            put(crate::peer_delivery::register).delete(crate::peer_delivery::withdraw),
         )
         .route("/v1/players/appearances/query", post(crate::player::query))
         .route(
@@ -459,6 +464,9 @@ async fn instance(State(state): State<AppState>) -> Json<InstanceResponse> {
             if runtime.visual.features.projectile_snapshots {
                 capabilities.push("projectile_snapshot_v1".to_owned());
             }
+            if runtime.peer_delivery.mode.is_enabled() {
+                capabilities.push(crate::peer_delivery::PEER_DELIVERY_CAPABILITY.to_owned());
+            }
             capabilities
         },
         auth: crate::models::InstanceAuth {
@@ -479,6 +487,11 @@ async fn instance(State(state): State<AppState>) -> Json<InstanceResponse> {
             heartbeat_interval_seconds: HEARTBEAT_INTERVAL_SECONDS,
             heartbeat_ttl_seconds: HEARTBEAT_TTL_SECONDS,
         },
+        peer_delivery: runtime
+            .peer_delivery
+            .mode
+            .is_enabled()
+            .then_some(runtime.peer_delivery),
     })
 }
 
@@ -1557,6 +1570,7 @@ pub(crate) mod tests {
             updates: Default::default(),
             cache: Default::default(),
             offline_identity: Default::default(),
+            peer_delivery: Default::default(),
             database_backend: "sqlite".into(),
             mysql_url: None,
             microsoft_client_secret: None,

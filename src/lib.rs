@@ -16,6 +16,7 @@ pub mod moderation;
 pub mod offline_authorization;
 pub mod offline_identity;
 pub mod offline_player;
+pub mod peer_delivery;
 pub mod performance;
 pub mod preview;
 pub mod protocol;

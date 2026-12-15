@@ -116,6 +116,9 @@ async fn main() -> anyhow::Result<()> {
                     let _ = tokio::fs::remove_file(path).await;
                 }
             }
+            if let Err(error) = cleanup_store.cleanup_expired_peer_offers() {
+                tracing::warn!(%error, "peer offer cleanup failed");
+            }
             if let Ok(mut entries) = tokio::fs::read_dir(&cleanup_dir).await {
                 let stale_before = std::time::SystemTime::now()
                     .checked_sub(std::time::Duration::from_secs(15 * 60));

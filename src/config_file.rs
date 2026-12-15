@@ -19,6 +19,7 @@ pub type Environment = BTreeMap<String, String>;
 #[serde(default, deny_unknown_fields)]
 pub struct FileConfig {
     pub offline_identity: crate::offline_identity::OfflineIdentitySettings,
+    pub peer_delivery: crate::peer_delivery::PeerDeliverySettings,
     pub performance: crate::performance::Performance,
     pub updates: crate::maintenance::UpdateSettings,
     pub cache: crate::catalog_cache::CacheSettings,
@@ -37,6 +38,7 @@ impl Default for FileConfig {
     fn default() -> Self {
         Self {
             offline_identity: Default::default(),
+            peer_delivery: Default::default(),
             performance: Default::default(),
             updates: Default::default(),
             cache: Default::default(),
@@ -571,6 +573,7 @@ impl LoadedConfig {
         }
         let cloud = CloudConfig {
             offline_identity: input.offline_identity.clone(),
+            peer_delivery: input.peer_delivery.clone(),
             database_backend: input.storage.backend.clone(),
             mysql_url,
             microsoft_client_secret,
@@ -813,6 +816,7 @@ fn validate_token(value: &str) -> Result<(), CloudError> {
 }
 fn validate(input: &FileConfig, file_mode: bool) -> Result<(), CloudError> {
     input.offline_identity.validate()?;
+    input.peer_delivery.validate()?;
     let limits = &input.limits;
     for (field, value, min, max) in [
         ("max_asset_bytes", limits.max_asset_bytes, 1, 4294967296),

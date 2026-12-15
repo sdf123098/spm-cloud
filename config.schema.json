@@ -530,6 +530,36 @@
           "default": 5
         }
       }
+    },
+    "peer_delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Experimental Cloud signaling for existing peer rooms. Off by default; models remain peer-to-peer and are never stored or relayed by Cloud.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "prefer_peer"
+          ],
+          "default": "off",
+          "description": "off disables the capability and offer field. prefer_peer enables experimental peer-delivery signaling. cloud_only is reserved and not accepted in 2.5.0."
+        },
+        "invite_ttl_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300,
+          "default": 60,
+          "description": "Maximum Cloud lifetime of a registered offer. The invitation's own earlier expiry still wins."
+        },
+        "max_offers_per_identity": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "default": 4,
+          "description": "Maximum unexpired offers one verified identity may register."
+        }
+      }
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

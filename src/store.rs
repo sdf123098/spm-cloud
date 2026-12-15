@@ -34,6 +34,7 @@ pub struct CloudStore {
     object_dir: Arc<PathBuf>,
     pub(crate) max_entity_query_count: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) visual: Arc<std::sync::RwLock<crate::visual::VisualSettings>>,
+    peer_delivery: Arc<std::sync::RwLock<crate::peer_delivery::PeerDeliverySettings>>,
 }
 
 #[derive(Clone, Debug)]
@@ -79,12 +80,22 @@ impl CloudStore {
             .expect("visual settings lock poisoned")
             .clone()
     }
+    pub(crate) fn peer_delivery_settings(&self) -> crate::peer_delivery::PeerDeliverySettings {
+        self.peer_delivery
+            .read()
+            .expect("peer delivery settings lock poisoned")
+            .clone()
+    }
     pub(crate) fn entity_query_limit(&self) -> usize {
         self.max_entity_query_count
             .load(std::sync::atomic::Ordering::Relaxed)
     }
     pub(crate) fn update_runtime_settings(&self, config: &CloudConfig) {
         *self.visual.write().expect("visual settings lock poisoned") = config.visual.clone();
+        *self
+            .peer_delivery
+            .write()
+            .expect("peer delivery settings lock poisoned") = config.peer_delivery.clone();
         self.max_entity_query_count.store(
             config.max_entity_query_count,
             std::sync::atomic::Ordering::Relaxed,
@@ -119,6 +130,7 @@ impl CloudStore {
                 config.max_entity_query_count,
             )),
             visual: Arc::new(std::sync::RwLock::new(config.visual.clone())),
+            peer_delivery: Arc::new(std::sync::RwLock::new(config.peer_delivery.clone())),
         };
         store.seed_bootstrap(
             &config.bootstrap_account_id,
@@ -135,6 +147,7 @@ impl CloudStore {
             crate::offline_identity::configure(&tx, &config.offline_identity)?;
             tx.commit()?;
         }
+        store.cleanup_peer_offers_at(crate::visual::now_ms())?;
         Ok(store)
     }
 
@@ -435,6 +448,7 @@ impl CloudStore {
         crate::admin::migrate(connection)?;
         crate::moderation::migrate(connection)?;
         crate::offline_identity::migrate(connection)?;
+        crate::peer_delivery::migrate(connection)?;
         Ok(())
     }
 
@@ -3253,6 +3267,7 @@ mod tests {
             updates: Default::default(),
             cache: Default::default(),
             offline_identity: Default::default(),
+            peer_delivery: Default::default(),
             database_backend: "sqlite".into(),
             mysql_url: None,
             microsoft_client_secret: None,
@@ -3694,6 +3709,7 @@ mod tests {
             updates: Default::default(),
             cache: Default::default(),
             offline_identity: Default::default(),
+            peer_delivery: Default::default(),
             database_backend: "sqlite".into(),
             mysql_url: None,
             microsoft_client_secret: None,

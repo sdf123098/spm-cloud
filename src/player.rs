@@ -55,6 +55,8 @@ pub struct PlayerAppearance {
     pub(crate) identity_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) discovery_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) peer_offer: Option<crate::peer_delivery::PeerOffer>,
 }
 
 pub async fn get(
@@ -138,7 +140,7 @@ pub async fn query(
     Ok(Json(serde_json::json!({"entries": entries})))
 }
 
-fn identity(
+pub(crate) fn identity(
     conn: &crate::database::Connection,
     account: &str,
     id: &str,
@@ -397,10 +399,13 @@ impl CloudStore {
             LEFT JOIN player_motion m ON m.identity_id=p.identity_id
             LEFT JOIN player_display_states d ON d.identity_id=p.identity_id
             WHERE p.entity_uuid=?1 AND p.updated_at>?2")?;
+        let offers_enabled = self.peer_delivery_settings().mode.is_enabled();
+        let now_ms = crate::visual::now_ms();
+        let fresh_after = now_ms / 1000 - 60;
         let mut result = Vec::new();
         for id in ids {
             let rows = statement
-                .query_map(params![id.to_string(), now() - 60], |row| {
+                .query_map(params![id.to_string(), fresh_after], |row| {
                     let visibility: Option<String> = row.get(6)?;
                     let asset: Option<String> = row.get(1)?;
                     let format: Option<String> = row.get(5)?;
@@ -450,18 +455,25 @@ impl CloudStore {
                     } else {
                         None
                     };
+                    let identity_id: String = row.get(12)?;
                     Ok((
                         row.get::<_, i64>(0)? as u64,
                         selection,
-                        Some(format!("verified:{}", row.get::<_, String>(12)?)),
+                        Some(format!("verified:{identity_id}")),
+                        identity_id,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             let count = rows.len();
-            let (revision, selection, publisher) = if count == 1 {
+            let (revision, selection, publisher, identity_id) = if count == 1 {
                 rows.into_iter().next().unwrap()
             } else {
-                (0, None, None)
+                (0, None, None, String::new())
+            };
+            let peer_offer = if offers_enabled && count == 1 {
+                crate::peer_delivery::active_peer_offer(&conn, &identity_id, *id, now_ms)?
+            } else {
+                None
             };
             result.push(PlayerAppearance {
                 entity_uuid: *id,
@@ -483,6 +495,7 @@ impl CloudStore {
                     }
                     .into(),
                 ),
+                peer_offer,
             });
         }
         Ok(result)
@@ -851,6 +864,7 @@ mod tests {
             updates: Default::default(),
             cache: Default::default(),
             offline_identity: Default::default(),
+            peer_delivery: Default::default(),
             database_backend: "sqlite".into(),
             mysql_url: None,
             microsoft_client_secret: None,

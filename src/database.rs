@@ -645,7 +645,15 @@ fn mysql_schema(sql: &str) -> String {
             .replace_all(&sql, |c: &regex::Captures<'_>| {
                 let name = &c[1];
                 let typ = if name.ends_with("_json")
-                    || ["object_path", "temp_path", "base_url", "reason", "data"].contains(&name)
+                    || [
+                        "object_path",
+                        "temp_path",
+                        "base_url",
+                        "reason",
+                        "data",
+                        "invitation",
+                    ]
+                    .contains(&name)
                 {
                     "LONGTEXT"
                 } else if [

@@ -10,6 +10,8 @@ pub struct InstanceResponse {
     pub capabilities: Vec<String>,
     pub auth: InstanceAuth,
     pub limits: Limits,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_delivery: Option<crate::peer_delivery::PeerDeliverySettings>,
 }
 
 #[derive(Clone, Debug, Serialize)]

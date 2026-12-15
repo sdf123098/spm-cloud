@@ -95,6 +95,43 @@ fn upload_limit_defaults_to_128_mib_and_json_value_reaches_runtime_config() {
 }
 
 #[test]
+fn peer_delivery_defaults_off_enables_live_and_rejects_invalid_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let defaults = LoadedConfig::load_with(None, dir.path(), &Environment::new()).unwrap();
+    assert_eq!(
+        defaults.effective_report()["effective"]["peer_delivery"],
+        json!({"mode":"off","invite_ttl_seconds":60,"max_offers_per_identity":4})
+    );
+    let (dir, loaded) = load(
+        json!({"peer_delivery":{"mode":"prefer_peer","invite_ttl_seconds":30,"max_offers_per_identity":2}}),
+        Environment::new(),
+    );
+    let loaded = loaded.unwrap();
+    assert_eq!(
+        serde_json::to_value(&loaded.cloud.peer_delivery).unwrap(),
+        json!({"mode":"prefer_peer","invite_ttl_seconds":30,"max_offers_per_identity":2})
+    );
+    for path in [
+        "peer_delivery.mode",
+        "peer_delivery.invite_ttl_seconds",
+        "peer_delivery.max_offers_per_identity",
+    ] {
+        assert_eq!(spm_cloud::config_apply::application(path), "live");
+    }
+    for invalid in [
+        json!({"peer_delivery":{"mode":"cloud_only"}}),
+        json!({"peer_delivery":{"mode":"off","invite_ttl_seconds":0}}),
+        json!({"peer_delivery":{"mode":"off","invite_ttl_seconds":301}}),
+        json!({"peer_delivery":{"mode":"off","max_offers_per_identity":0}}),
+        json!({"peer_delivery":{"mode":"off","max_offers_per_identity":17}}),
+        json!({"peer_delivery":{"mode":"prefer_peer","extra":true}}),
+    ] {
+        assert!(load(invalid, Environment::new()).1.is_err());
+    }
+    drop(dir);
+}
+
+#[test]
 fn explicit_file_paths_are_independent_of_data_dir() {
     let (dir, loaded) = load(
         json!({"storage":{"data_dir":"data","database_path":"data/spm-cloud.db","object_dir":"data/objects"}}),

@@ -8,6 +8,10 @@ register('client','offline_identity',[
  ['session_ttl_seconds','离线发布会话有效期','有效发布会续期；到期后停止向观察者提供外观。','number',1,'秒'],
  ['activation_requests_per_minute','每分钟离线激活上限','限制同一账号创建离线发布会话的次数。','number'],
  ['issuance_requests_per_hour','每小时设备注册上限','同一账号注册离线设备的次数限制。','number']]);
+register('client','peer_delivery',[
+ ['mode','Peer 模型直传（实验）','默认关闭。开启后客户端可通过 Cloud 发现既有 TLS/TCP peer 房间的邀请；Cloud 不存储或转发模型字节，NAT/防火墙后缺少可达端点时仍可能直连失败。','select',1,'',[['off','关闭'],['prefer_peer','优先尝试 Peer（实验）']]],
+ ['invite_ttl_seconds','邀请登记有效期','发布方邀请在 Cloud 的最长保留时间；邀请自身更早过期时以较早时间为准。','number',1,'秒'],
+ ['max_offers_per_identity','每个身份同时登记的邀请上限','限制一个已验证身份尚未过期的邀请登记数量。','number',1,'个']]);
 function register(tab,group,entries){for(const [key,title,help,control='text',scale=1,unit='',choices]of entries)registry[`${group}.${key}`]={tab,title,help,control,scale,unit,choices};}
 register('general','instance',[
  ['instance_id','实例标识','用于区分 Cloud 实例。修改后重启服务生效。'],
