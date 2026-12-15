@@ -703,7 +703,37 @@ async fn offer_expiry_honors_invitation_ttl_caps_cleans_and_survives_restart_unt
     }
     wait_for_cleared_offers(&state).await;
 
-    set_peer_delivery(&state, "prefer_peer", 1, 4).await;
+    // The live listener owns its runtime configuration. Change its policy through
+    // its authenticated admin API rather than mutating only the test's AppState.
+    let (status, current) = call_listener(
+        &client,
+        &origin,
+        reqwest::Method::GET,
+        "/admin/api/config",
+        None,
+        Some(OWNER_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    let mut requested = current["config"].clone();
+    requested["peer_delivery"] =
+        json!({"mode":"prefer_peer","invite_ttl_seconds":1,"max_offers_per_identity":4});
+    let (status, saved) = call_listener(
+        &client,
+        &origin,
+        reqwest::Method::PUT,
+        "/admin/api/config",
+        Some(json!({"config":requested,"revision":current["revision"]})),
+        Some(OWNER_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert!(
+        saved["applied_fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("peer_delivery.invite_ttl_seconds"))
+    );
     let before_register = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -726,6 +756,17 @@ async fn offer_expiry_honors_invitation_ttl_caps_cleans_and_survives_restart_unt
     let expires = receipt["peer_offer"]["expires_at_unix_ms"]
         .as_i64()
         .unwrap();
+    let (status, instance) = call_listener(
+        &client,
+        &origin,
+        reqwest::Method::GET,
+        "/v1/instance",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{instance}");
+    assert_eq!(instance["peer_delivery"]["invite_ttl_seconds"], 1);
     assert!(expires > after_register);
     assert!(
         expires <= after_register + 1000,
@@ -758,7 +799,29 @@ async fn offer_expiry_honors_invitation_ttl_caps_cleans_and_survives_restart_unt
     }
     wait_for_cleared_offers(&state).await;
 
-    set_peer_delivery(&state, "prefer_peer", 60, 4).await;
+    let (status, current) = call_listener(
+        &client,
+        &origin,
+        reqwest::Method::GET,
+        "/admin/api/config",
+        None,
+        Some(OWNER_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    let mut requested = current["config"].clone();
+    requested["peer_delivery"] =
+        json!({"mode":"prefer_peer","invite_ttl_seconds":60,"max_offers_per_identity":4});
+    let (status, saved) = call_listener(
+        &client,
+        &origin,
+        reqwest::Method::PUT,
+        "/admin/api/config",
+        Some(json!({"config":requested,"revision":current["revision"]})),
+        Some(OWNER_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
     let invitation = invitation();
     let (status, _) = call(
         &state,
