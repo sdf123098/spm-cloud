@@ -11,6 +11,7 @@ use spm_cloud::{
 };
 use std::{
     path::Path,
+    process::{Child, Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tower::ServiceExt;
@@ -103,6 +104,60 @@ async fn set_peer_delivery(state: &AppState, mode: &str, ttl: u64, max: u64) -> 
     .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     saved
+}
+
+struct RunningCloud(Child);
+
+impl Drop for RunningCloud {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Request-owned executable with the real HTTP listener and maintenance loop.
+fn start_cloud(dir: &Path, bind: std::net::SocketAddr) -> (RunningCloud, String) {
+    let config_path = dir.join("config.json");
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    config["instance"]["bind"] = json!(bind.to_string());
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spm-cloud"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("SPM_CLOUD_") || key == "RUST_LOG" {
+            command.env_remove(key);
+        }
+    }
+    let child = command
+        .arg("--config")
+        .arg(&config_path)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    (RunningCloud(child), format!("http://{bind}"))
+}
+
+async fn call_listener(
+    client: &reqwest::Client,
+    origin: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = client.request(method, format!("{origin}{path}"));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    (status, response.json().await.unwrap_or(Value::Null))
 }
 
 fn now_seconds() -> i64 {
@@ -576,6 +631,25 @@ async fn offer_expiry_honors_invitation_ttl_caps_cleans_and_survives_restart_unt
         "invite_ttl_seconds":60,
         "max_offers_per_identity":4
     })));
+    let (_cloud, origin) = start_cloud(dir.path(), state.runtime_config().bind_addr);
+    let client = reqwest::Client::new();
+    let mut ready = false;
+    for _ in 0..80 {
+        if client
+            .get(format!("{origin}/v1/instance"))
+            .send()
+            .await
+            .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ready,
+        "test-owned server must bind its configured loopback listener"
+    );
     let players = players(&state).await;
     let short_expiry = now_seconds() + 1;
     let short = invitation_until(short_expiry, 3);
@@ -609,9 +683,10 @@ async fn offer_expiry_honors_invitation_ttl_caps_cleans_and_survives_restart_unt
         .unwrap()
         .as_millis() as i64;
     let long_lived = invitation();
-    let (status, receipt) = call(
-        &state,
-        "PUT",
+    let (status, receipt) = call_listener(
+        &client,
+        &origin,
+        reqwest::Method::PUT,
         "/v1/players/me/peer-offer",
         Some(offer_body(players.publisher_uuid, &long_lived)),
         Some(OWNER_TOKEN),
@@ -639,7 +714,16 @@ async fn offer_expiry_honors_invitation_ttl_caps_cleans_and_survives_restart_unt
         tokio::time::sleep(Duration::from_millis((expires - now_ms) as u64)).await;
     }
     loop {
-        let (_, expired) = query(&state, &players.observer_token, &[players.publisher_uuid]).await;
+        let (status, expired) = call_listener(
+            &client,
+            &origin,
+            reqwest::Method::POST,
+            "/v1/players/appearances/query",
+            Some(json!({"entity_uuids":[players.publisher_uuid]})),
+            Some(&players.observer_token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{expired}");
         if expired["entries"][0].get("peer_offer").is_none() {
             break;
         }
