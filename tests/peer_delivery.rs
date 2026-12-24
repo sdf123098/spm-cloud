@@ -672,7 +672,9 @@ async fn offer_expiry_honors_invitation_ttl_caps_cleans_and_survives_restart_unt
         "test-owned server must bind its configured loopback listener"
     );
     let players = players(&state).await;
-    let short_expiry = now_seconds() + 1;
+    // Leave headroom past the 1-second timestamp boundary so PUT and the live query
+    // cannot expire before completing on loaded CI runners.
+    let short_expiry = now_seconds() + 3;
     let short = invitation_until(short_expiry, 3);
     let (status, receipt) = call(
         &state,
