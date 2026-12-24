@@ -660,6 +660,7 @@ fn mysql_schema(sql: &str) -> String {
                     "password_hash",
                     "display_name",
                     "name",
+                    "name_search",
                     "username",
                     "texture_id",
                     "session_path",
@@ -746,6 +747,17 @@ mod tests {
         );
         assert!(sql.contains("FOREIGN KEY (account_id) REFERENCES accounts(account_id)"));
         assert!(sql.contains("payload_json LONGTEXT"));
+        // Asset search names hold normalized Unicode; MySQL must use a Unicode character
+        // column with enough room, never a 128-character slug column.
+        let sql = mysql_schema(
+            "ALTER TABLE asset_revisions ADD COLUMN name_search TEXT NOT NULL DEFAULT ''",
+        );
+        assert!(sql.contains("name_search VARCHAR(1024) NOT NULL DEFAULT ''"));
+        let sql = mysql_schema(
+            "CREATE TABLE IF NOT EXISTS asset_revisions (asset_id TEXT NOT NULL, name TEXT NOT NULL, name_search TEXT NOT NULL DEFAULT '')",
+        );
+        assert!(sql.contains("name_search VARCHAR(1024) NOT NULL DEFAULT ''"));
+        assert!(sql.ends_with(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"));
     }
     #[test]
     fn transactions_rollback_and_empty_rows_stay_optional() {

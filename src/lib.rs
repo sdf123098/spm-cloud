@@ -21,6 +21,7 @@ pub mod performance;
 pub mod preview;
 pub mod protocol;
 pub mod realtime;
+pub mod search;
 pub mod store;
 pub mod thumbnails;
 

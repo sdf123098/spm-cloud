@@ -2144,6 +2144,7 @@ dependencies = [
  "hex",
  "http",
  "http-body-util",
+ "icu_normalizer",
  "mysql",
  "pbkdf2",
  "prost",

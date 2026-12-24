@@ -151,6 +151,36 @@ impl CloudStore {
         Ok(store)
     }
 
+    /// Fills `name_search` for revisions created before the column existed.
+    /// Display names and all earlier columns are read-only here; a repeated call finds
+    /// nothing left to do, so restarts and migrated copies are cheap.
+    fn backfill_name_search(connection: &Connection) -> Result<(), CloudError> {
+        let pending: Vec<(String, i64, String)> = {
+            let mut stmt = connection.prepare(
+                "SELECT asset_id, revision, name FROM asset_revisions WHERE name_search = ''",
+            )?;
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for (asset_id, revision, name) in pending {
+            connection.execute(
+                "UPDATE asset_revisions SET name_search = ?1 WHERE asset_id = ?2 AND revision = ?3",
+                rusqlite::params![
+                    crate::search::normalize_search_text(&name),
+                    asset_id,
+                    revision
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn migrate(connection: &Connection) -> Result<(), CloudError> {
         connection.execute_batch(
             "BEGIN;
@@ -296,6 +326,7 @@ impl CloudStore {
                  asset_id TEXT NOT NULL REFERENCES assets(asset_id),
                  revision INTEGER NOT NULL,
                  name TEXT NOT NULL,
+                 name_search TEXT NOT NULL DEFAULT '',
                  format TEXT NOT NULL,
                  raw_sha256 TEXT NOT NULL,
                  byte_length INTEGER NOT NULL,
@@ -421,6 +452,7 @@ impl CloudStore {
         // Thumbnails are optional derived data: an asset whose render failed keeps
         // working, so every column is nullable and no backfill is required here.
         for column in [
+            "name_search TEXT NOT NULL DEFAULT ''",
             "thumbnail_sha256 TEXT",
             "thumbnail_bytes INTEGER",
             "thumbnail_path TEXT",
@@ -439,6 +471,9 @@ impl CloudStore {
                 )?;
             }
         }
+        // Also heals a database where the column was added but the process stopped
+        // before its historical rows were filled. Already-indexed rows are skipped.
+        Self::backfill_name_search(connection)?;
         connection.execute_batch("CREATE TABLE IF NOT EXISTS player_canonical_names(identity_id TEXT PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE IF NOT EXISTS player_appearances(identity_id TEXT PRIMARY KEY, entity_uuid TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, asset_id TEXT, asset_revision INTEGER, raw_sha256 TEXT, texture_id TEXT, updated_at INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS player_appearances_entity ON player_appearances(entity_uuid,updated_at); CREATE TABLE IF NOT EXISTS entity_model_shares(target_id TEXT PRIMARY KEY, shared_by_account_id TEXT NOT NULL, asset_id TEXT NOT NULL, asset_revision INTEGER NOT NULL, raw_sha256 TEXT NOT NULL); CREATE TABLE IF NOT EXISTS player_motion(identity_id TEXT PRIMARY KEY REFERENCES identities(identity_id) ON DELETE CASCADE, motion_json TEXT NOT NULL);")?;
         crate::game_auth::migrate(connection)?;
         crate::visual::migrate(connection)?;
@@ -2204,7 +2239,8 @@ impl CloudStore {
             [asset_id],
             |row| row.get(0),
         )?;
-        tx.execute("INSERT INTO asset_revisions(asset_id, revision, name, format, raw_sha256, byte_length, object_path, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))", params![asset_id, revision, name, format, sha256, byte_length as i64, object_path.to_string_lossy().to_string()])?;
+        let name_search = crate::search::normalize_search_text(name);
+        tx.execute("INSERT INTO asset_revisions(asset_id, revision, name, name_search, format, raw_sha256, byte_length, object_path, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, datetime('now'))", params![asset_id, revision, name, name_search, format, sha256, byte_length as i64, object_path.to_string_lossy().to_string()])?;
         tx.execute("INSERT INTO catalog_events(tenant_id, asset_id, revision, created_at) VALUES (?1, ?2, ?3, datetime('now'))", params![account_id, asset_id, revision])?;
         tx.execute("INSERT INTO asset_acl(asset_id, account_id, permission) VALUES (?1, ?2, 'manage') ON CONFLICT(asset_id, account_id) DO UPDATE SET permission = 'manage'", params![asset_id, account_id])?;
         let summary = AssetSummary {
@@ -3245,6 +3281,79 @@ mod tests {
         );
         assert!(connection.execute("INSERT INTO asset_revisions(asset_id, revision, name, format, raw_sha256, byte_length, object_path, created_at) SELECT 'missing-asset', 1, name, format, raw_sha256, byte_length, object_path, created_at FROM asset_revisions WHERE revision = 1", []).is_err(), "asset foreign key survives migration");
         assert_eq!(connection.query_row("SELECT COUNT(*) FROM pragma_index_list('asset_revisions') WHERE name = 'idx_asset_revisions_sha' AND \"unique\" = 0", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn name_search_migration_backfills_legacy_rows_without_rewriting_display_names() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE accounts(account_id TEXT PRIMARY KEY, created_at TEXT NOT NULL);
+                 INSERT INTO accounts VALUES('owner', 'preserved-account-time');
+                 CREATE TABLE assets(asset_id TEXT PRIMARY KEY, owner_account_id TEXT NOT NULL REFERENCES accounts(account_id), current_revision INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO assets VALUES('legacy-model', 'owner', 1);
+                 CREATE TABLE asset_revisions(asset_id TEXT NOT NULL REFERENCES assets(asset_id), revision INTEGER NOT NULL, name TEXT NOT NULL, format TEXT NOT NULL, raw_sha256 TEXT NOT NULL, byte_length INTEGER NOT NULL, object_path TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(asset_id, revision), UNIQUE(raw_sha256));
+                 INSERT INTO asset_revisions VALUES('legacy-model', 1, 'ＡＢＣ　女仆_100%', 'ysm', 'legacy-sha', 37, 'kept/object/path', 'preserved-revision-time');
+                 CREATE TABLE asset_acl(asset_id TEXT NOT NULL REFERENCES assets(asset_id), account_id TEXT NOT NULL REFERENCES accounts(account_id), permission TEXT NOT NULL, PRIMARY KEY(asset_id, account_id));
+                 INSERT INTO asset_acl VALUES('legacy-model', 'owner', 'manage');",
+            )
+            .unwrap();
+        CloudStore::migrate(&connection).unwrap();
+        CloudStore::migrate(&connection).unwrap();
+        let (display, search): (String, String) = connection
+            .query_row(
+                "SELECT name, name_search FROM asset_revisions WHERE asset_id = 'legacy-model' AND revision = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            display, "ＡＢＣ　女仆_100%",
+            "display name must remain verbatim"
+        );
+        assert_eq!(search, "abc 女仆_100%");
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM asset_revisions WHERE name_search = ''",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn registering_an_asset_stores_normalized_name_search_and_verbatim_display_name() {
+        let (state, dir) = crate::api::tests::test_state(false);
+        let path = dir.path().join("asset-search-index");
+        state
+            .store
+            .register_asset(
+                "account_local",
+                "search-index",
+                "Ｅｔｏｉｌｅ　女仆",
+                "ysm",
+                &"c".repeat(64),
+                1,
+                &path,
+            )
+            .unwrap();
+        let (display, search): (String, String) = state
+            .store
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT name, name_search FROM asset_revisions WHERE asset_id = 'search-index' AND revision = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(display, "Ｅｔｏｉｌｅ　女仆");
+        assert_eq!(search, "etoile 女仆");
     }
 
     #[test]
